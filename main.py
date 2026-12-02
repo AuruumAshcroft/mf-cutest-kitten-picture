@@ -20,10 +20,13 @@ What this program does: it copies ``kitten.jpg`` byte-for-byte to
 ``/output/entry.png`` (the bounty gate accepts a whole PNG or JPEG
 file, whatever the output filename says), then validates the gate
 itself — JPEG magic, dimensions read from the SOF marker, file size
-at most 1 MiB, and neither side over 1024 px — and refuses to finish
-quietly if any check fails.
+at most 1 MiB, and neither side over 1024 px — walks the whole marker
+stream to confirm the file ends with the EOI marker (FF D9), so a
+truncated JPEG is rejected, and prints the sha256 of the written file
+for audit. It refuses to finish quietly if any check fails.
 """
 
+import hashlib
 import os
 import sys
 
@@ -78,6 +81,69 @@ def read_jpeg_dimensions(data):
     raise ValueError("no SOF marker found: cannot read JPEG dimensions")
 
 
+def validate_jpeg_complete(data):
+    """Walk the JPEG marker stream to the end and require an EOI marker.
+
+    A file that passes the header checks above can still be truncated
+    (cut off mid-scan), so this walks every segment like
+    ``read_jpeg_dimensions`` does, and once it reaches the SOS segment it
+    scans the entropy-coded data for the EOI marker (FF D9). The file
+    must end exactly at that marker — anything after it, or no EOI at
+    all, means the JPEG is incomplete and the entry is rejected.
+    Pure stdlib: only byte arithmetic on ``data``.
+    """
+    if len(data) < 2 or data[0] != 0xFF or data[1] != 0xD8:
+        raise ValueError("not a JPEG: missing SOI marker (FF D8)")
+
+    pos = 2
+    while pos + 1 < len(data):
+        if data[pos] != 0xFF:
+            raise ValueError("corrupt JPEG: expected marker prefix FF at "
+                             "offset %d" % pos)
+        marker = data[pos + 1]
+        if marker == 0xFF:
+            pos += 1
+            continue
+        if marker == 0xD9:  # EOI — the file must end here
+            if pos + 2 != len(data):
+                raise ValueError("corrupt JPEG: trailing data after EOI marker")
+            return
+        if marker == 0xD8 or marker == 0x01 or 0xD0 <= marker <= 0xD7:
+            pos += 2
+            continue
+        if pos + 4 > len(data):
+            raise ValueError("corrupt JPEG: truncated segment header")
+        length = (data[pos + 2] << 8) | data[pos + 3]
+        if length < 2:
+            raise ValueError("corrupt JPEG: bad segment length")
+        if marker == 0xDA:  # SOS: entropy data follows; scan it for EOI
+            scan = pos + 2 + length
+            while scan + 1 < len(data):
+                if data[scan] == 0xFF:
+                    nxt = data[scan + 1]
+                    if nxt == 0x00:  # stuffed byte, part of the image data
+                        scan += 2
+                        continue
+                    if nxt == 0xFF:  # padding, step past one 0xFF
+                        scan += 1
+                        continue
+                    if nxt == 0xD9:  # EOI — the file must end here
+                        if scan + 2 != len(data):
+                            raise ValueError("corrupt JPEG: trailing data "
+                                             "after EOI marker")
+                        return
+                    # Any other marker here (e.g. RSTn) is part of the
+                    # scan data; keep looking for EOI.
+                    scan += 2
+                    continue
+                scan += 1
+            raise ValueError("corrupt JPEG: no EOI marker (FF D9) found — "
+                             "file is truncated")
+        pos += 2 + length
+    raise ValueError("corrupt JPEG: no EOI marker (FF D9) found — "
+                     "file is truncated")
+
+
 def validate_gate(data, width, height):
     """Check the bounty gate; raise ValueError with a clear reason on failure."""
     if len(data) > MAX_BYTES:
@@ -107,9 +173,14 @@ def main():
         raise ValueError("output differs from source: copy was not byte-for-byte")
     width, height = read_jpeg_dimensions(written)
     validate_gate(written, width, height)
+    # Full marker walk: the file must end with the EOI marker, so a
+    # JPEG truncated mid-scan (which passes the header checks) is caught.
+    validate_jpeg_complete(written)
 
+    sha256 = hashlib.sha256(written).hexdigest()
     print("wrote %s (%d bytes, %dx%d JPEG) — gate OK"
           % (OUT, len(written), width, height))
+    print("sha256: %s" % sha256)
     return 0
 
 
